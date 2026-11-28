@@ -1,0 +1,354 @@
+name: Build APK
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.acilis.video"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.acilis.video"
+                  minSdk = 24
+                  targetSdk = 33
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.HOME"/>
+                  </intent>
+              </queries>
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@android:drawable/ic_media_play"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".VideoActivity" android:exported="false"
+                      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+                      android:directBootAware="true" android:showWhenLocked="true" android:turnScreenOn="true"
+                      android:excludeFromRecents="true"/>
+                  <activity android:name=".HomeActivity" android:exported="true"
+                      android:directBootAware="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar"
+                      android:excludeFromRecents="true" android:stateNotNeeded="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.HOME"/>
+                          <category android:name="android.intent.category.DEFAULT"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".BootReceiver" android:exported="true" android:directBootAware="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/acilis/video
+          cat > app/src/main/java/com/acilis/video/BootReceiver.kt <<'EOF'
+          package com.acilis.video
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.provider.Settings
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val dp = context.createDeviceProtectedStorageContext()
+                  // Aynı açılışta iki kez oynatma (kilitli + kilit açık olayları)
+                  val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+                  val sp = dp.getSharedPreferences("p", Context.MODE_PRIVATE)
+                  if (boot != -1 && sp.getInt("last", -2) == boot) return
+                  sp.edit().putInt("last", boot).apply()
+
+                  val i = Intent(context, VideoActivity::class.java)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  context.startActivity(i)
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/acilis/video
+          cat > app/src/main/java/com/acilis/video/Fwd.kt <<'EOF'
+          package com.acilis.video
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.provider.Settings
+
+          object Fwd {
+              private fun homeIntent(): Intent =
+                  Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+
+              // Asıl ana ekran uygulamasını (launcher) hatırla
+              fun remember(ctx: Context) {
+                  val ri = ctx.packageManager.resolveActivity(homeIntent(), PackageManager.MATCH_DEFAULT_ONLY)
+                  val ai = ri?.activityInfo ?: return
+                  if (ai.packageName == ctx.packageName || ai.packageName == "android") return
+                  ctx.createDeviceProtectedStorageContext()
+                      .getSharedPreferences("p", Context.MODE_PRIVATE)
+                      .edit()
+                      .putString("real", ComponentName(ai.packageName, ai.name).flattenToString())
+                      .apply()
+              }
+
+              // Asıl ana ekrana geç
+              fun go(ctx: Context) {
+                  val sp = ctx.createDeviceProtectedStorageContext()
+                      .getSharedPreferences("p", Context.MODE_PRIVATE)
+                  val saved = sp.getString("real", null)
+                  var comp: ComponentName? = null
+                  if (saved != null) comp = ComponentName.unflattenFromString(saved)
+                  if (comp == null) {
+                      val list = ctx.packageManager.queryIntentActivities(homeIntent(), 0)
+                      for (r in list) {
+                          val p = r.activityInfo.packageName
+                          if (p != ctx.packageName && p != "android") {
+                              comp = ComponentName(p, r.activityInfo.name)
+                              break
+                          }
+                      }
+                  }
+                  if (comp != null) {
+                      val i = homeIntent().setComponent(comp).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      try { ctx.startActivity(i); return } catch (e: Exception) { }
+                  }
+                  val s = Intent(Settings.ACTION_HOME_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  try { ctx.startActivity(s) } catch (e: Exception) { }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/acilis/video
+          cat > app/src/main/java/com/acilis/video/HomeActivity.kt <<'EOF'
+          package com.acilis.video
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+
+          class HomeActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val dp = createDeviceProtectedStorageContext()
+                  val sp = dp.getSharedPreferences("p", Context.MODE_PRIVATE)
+                  val boot = Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
+                  val has = dp.getFileStreamPath("v.mp4").exists()
+                  if (has && sp.getInt("last", -2) != boot) {
+                      sp.edit().putInt("last", boot).apply()
+                      val i = Intent(this, VideoActivity::class.java)
+                      i.putExtra("forward", true)
+                      startActivity(i)
+                  } else {
+                      Fwd.go(this)
+                  }
+                  finish()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/acilis/video
+          cat > app/src/main/java/com/acilis/video/MainActivity.kt <<'EOF'
+          package com.acilis.video
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.gravity = Gravity.CENTER
+                  l.setPadding(48, 48, 48, 48)
+
+                  status = TextView(this)
+                  status.textSize = 16f
+                  status.gravity = Gravity.CENTER
+
+                  fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+
+                  l.addView(status)
+                  l.addView(btn("1) Video seç") {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "video/*"
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                      startActivityForResult(i, 1)
+                  })
+                  l.addView(btn("2) Üstte gösterme iznini ver") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  })
+                  l.addView(btn("3) Pil kısıtlamasını kaldır") {
+                      startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                  })
+                  l.addView(btn("4) Videoyu şimdi dene") {
+                      startActivity(Intent(this, VideoActivity::class.java))
+                  })
+                  l.addView(btn("5) Ana ekran uygulamasını seç (daha erken açılış)") {
+                      startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
+                  })
+                  setContentView(l)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  Fwd.remember(this)
+                  val v = createDeviceProtectedStorageContext().getFileStreamPath("v.mp4").exists()
+                  val o = Settings.canDrawOverlays(this)
+                  status.text = "Video: " + (if (v) "seçildi ✓" else "seçilmedi") +
+                      "\nÜstte gösterme izni: " + (if (o) "verildi ✓" else "verilmedi")
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val u = data?.data
+                  if (requestCode == 1 && resultCode == RESULT_OK && u != null) {
+                      status.text = "Video kaydediliyor..."
+                      Thread {
+                          try {
+                              val dp = createDeviceProtectedStorageContext()
+                              contentResolver.openInputStream(u)?.use { i ->
+                                  dp.openFileOutput("v.mp4", MODE_PRIVATE).use { o -> i.copyTo(o) }
+                              }
+                          } catch (e: Exception) { }
+                          runOnUiThread { onResume() }
+                      }.start()
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/acilis/video
+          cat > app/src/main/java/com/acilis/video/VideoActivity.kt <<'EOF'
+          package com.acilis.video
+
+          import android.app.Activity
+          import android.app.KeyguardManager
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.VideoView
+
+          class VideoActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 27) {
+                      setShowWhenLocked(true); setTurnScreenOn(true)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+                  }
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                      if (!km.isKeyguardSecure) km.requestDismissKeyguard(this, null)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
+                  }
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  @Suppress("DEPRECATION")
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+                      View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                      View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+
+                  val f = createDeviceProtectedStorageContext().getFileStreamPath("v.mp4")
+                  if (!f.exists()) { done(); return }
+                  val vv = VideoView(this)
+                  setContentView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+                  vv.setOnCompletionListener { done() }
+                  vv.setOnErrorListener { _, _, _ -> done(); true }
+                  vv.setVideoURI(Uri.fromFile(f))
+                  vv.start()
+              }
+
+              private fun done() {
+                  if (intent.getBooleanExtra("forward", false)) Fwd.go(this)
+                  finish()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="app_name">Açılış Videosu</string></resources>
+          EOF
+          mkdir -p .
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p .
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=false
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          mkdir -p .
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AcilisVideo"
+          include(":app")
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AcilisVideo-apk
+          path: app/build/outputs/apk/debug/*.apk
